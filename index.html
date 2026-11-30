@@ -1349,7 +1349,7 @@
 <div id="gongsigaEmbed">
   <header>
     <h1>전국 부동산 가격 조회</h1>
-    <p>공동주택 공시가격 · 개별주택가격 · 개별공시지가(전국) / 오피스텔 기준시가(부산) · 허그한도 금액을 클릭하면 수익률 분석에 자동 반영됩니다</p>
+    <p>공동주택 공시가격 · 오피스텔·상가 기준시가 · 개별주택가격 · 개별공시지가 (전국) · 허그한도 금액을 클릭하면 수익률 분석에 자동 반영됩니다</p>
   </header>
   <div class="search-wrap">
     <div class="search-box" style="position:relative">
@@ -1512,28 +1512,86 @@ async function _gsIndvdHouse(pnu) {
   });
 }
 
+// ── 오피스텔·상가 기준시가 (국세청 고시 파일 → data/gijun/시군구/법정동.json) ──
+//  원본: 공공데이터포털 「국세청_상업용건물 오피스텔 기준시가」(매년 1월 1일 기준, 3월 공개)
+//  갱신 방법: scripts/build_gijun.py (README 참고)
+//  파일 구조: { "본번-부번": { n: 건물명, u: [[종류(O/S), 동, 층, 호, ㎡당 고시가격, 전용, 공용, 건물명(다를 때만)], ...] } }
+const GS_GIJUN_BASE = 'data/gijun/';
+const GS_GIJUN_DATE = '2026년 1월 1일';
+const _gsGijunCache = {};
+
+async function _gsGijunFile(bdong) {
+  if (_gsGijunCache[bdong]) return _gsGijunCache[bdong];
+  const r = await fetch(`${GS_GIJUN_BASE}${bdong.slice(0, 5)}/${bdong}.json`);
+  if (r.status === 404) return (_gsGijunCache[bdong] = {});
+  if (!r.ok) throw new Error(`기준시가 자료 오류 (HTTP ${r.status})`);
+  return (_gsGijunCache[bdong] = await r.json());
+}
+
+async function _gsGijunItems(geo) {
+  const d = await _gsGijunFile(String(geo.bdong_cd));
+  const mtn = geo.mtn ? '산' : '';
+  const key = `${mtn}${geo.bun || 0}-${geo.ji || 0}`;
+  let keys = d[key] ? [key] : [];
+  let approx = false;
+  // 카카오 지번과 국세청 지번(부번)이 다른 경우 → 같은 본번 건물을 후보로 보여줌
+  if (!keys.length) {
+    keys = Object.keys(d).filter(k => k.split('-')[0] === `${mtn}${geo.bun || 0}`);
+    approx = keys.length > 0;
+  }
+  if (!keys.length) return null;
+  const flNum = f => { const s = String(f || ''); const n = parseInt(s.replace(/[^0-9]/g, '')) || 0; return /^B|지하/.test(s) ? -n : n; };
+  const items = [];
+  keys.forEach(k => d[k].u.forEach(u => {
+    const area = (u[5] || 0) + (u[6] || 0);
+    items.push({
+      kind:        u[0] === 'O' ? '오피스텔' : '상가',
+      bldg_name:   u[7] || d[k].n,
+      dong_nm:     u[1],
+      floor_no:    u[2],
+      ho_no:       u[3],
+      price:       u[4],
+      excl_area:   u[5],
+      share_area:  u[6],
+      bldg_area:   Math.round(area * 1000) / 1000,
+      total_price: Math.round(u[4] * area),
+      jibun:       k,
+    });
+  }));
+  items.sort((a, b) =>
+    a.bldg_name.localeCompare(b.bldg_name, 'ko') ||
+    (flNum(a.floor_no) - flNum(b.floor_no)) ||
+    String(a.ho_no).localeCompare(String(b.ho_no), 'ko', { numeric: true }));
+  return { items, approx, keys };
+}
+
 // 부산 서버와 같은 모양의 결과 객체를 만들어서 renderResult를 그대로 재사용
 async function fetchNationwide(geo) {
   const pnu = _gsPnu(geo);
-  const [apt, land, house] = await Promise.allSettled([
-    _gsApartItems(pnu), _gsLandPrice(pnu), _gsIndvdHouse(pnu)
+  const [apt, land, house, gijun] = await Promise.allSettled([
+    _gsApartItems(pnu), _gsLandPrice(pnu), _gsIndvdHouse(pnu), _gsGijunItems(geo)
   ]);
   const ok = r => (r.status === 'fulfilled' ? r.value : null);
-  const a = ok(apt), l = ok(land), h = ok(house);
-  if (!a && !l && !h && [apt, land, house].every(r => r.status === 'rejected')) {
+  const a = ok(apt), l = ok(land), h = ok(house), g = ok(gijun);
+  if (gijun.status === 'rejected') console.warn('[기준시가] 조회 실패', gijun.reason);
+  if (!a && !l && !h && !g && [apt, land, house, gijun].every(r => r.status === 'rejected')) {
     throw new Error(apt.reason?.message || 'vworld 조회 실패');
   }
+  const gItemsArr = g ? g.items : [];
+  const onlyStore = gItemsArr.length && gItemsArr.every(it => it.kind === '상가');
   return {
     source:          'vworld',
-    bldg_type:       a ? '공동주택' : '기타',
+    bldg_type:       (a && g) ? '혼합' : a ? '공동주택' : g ? (onlyStore ? '기타' : '오피스텔') : '기타',
+    gj_source:       g ? 'nts' : null,
+    gj_approx:       g ? g.approx : false,
     bldg_info:       null,
     gongsi_price:    l ? l.price : null,
     gongsi_year:     l ? l.year : null,
     indvd_price:     h ? h.price : null,
     indvd_year:      h ? h.year : null,
     gongdong_year:   a ? a.year : null,
-    gigjungsi_count: 0,
-    gigjungsi_items: [],
+    gigjungsi_count: gItemsArr.length,
+    gigjungsi_items: gItemsArr,
     gongdong_count:  a ? a.items.length : 0,
     gongdong_items:  a ? a.items : [],
   };
@@ -1576,7 +1634,7 @@ function showKakaoList(docs) {
       <div style="font-size:15px;font-weight:700;color:#1a2a4a;margin-bottom:4px">
         검색 결과 ${docs.length}건 — 선택하세요
       </div>
-      <div style="font-size:12px;color:#aaa;margin-bottom:12px">공동주택 공시가격은 전국 조회 · 오피스텔 기준시가는 부산만 제공됩니다</div>
+      <div style="font-size:12px;color:#aaa;margin-bottom:12px">전국 공동주택 공시가격 · 오피스텔·상가 기준시가를 조회합니다</div>
       <div style="display:flex;flex-direction:column">
         ${docs.map((doc, i) => {
           const road = doc.road_address_name ? `<div style="font-size:13px;color:#3a7bd5;margin-top:2px">[도로명] ${doc.road_address_name}</div>` : '';
@@ -1648,11 +1706,11 @@ function renderResult(geo, data) {
   const hasGD = data.gongdong_count  > 0;
   const isNation = data.source === 'vworld';
   const won = v => Number(v).toLocaleString('ko-KR') + '원';
-  // 부산 외 지역 안내 (오피스텔 기준시가는 홈택스에서만 확인 가능)
-  const offiNote = (isNation && !data.is_busan) ? `
+  // 지번이 정확히 일치하지 않아 같은 본번 건물을 보여줄 때 안내
+  const offiNote = data.gj_approx ? `
     <div style="margin-top:12px;padding:10px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12px;color:#92400e;line-height:1.6">
-      ℹ️ 부산 외 지역은 <b>오피스텔 기준시가</b>를 자동 조회할 수 없습니다.
-      오피스텔이라면 <a href="https://www.hometax.go.kr/websquare/websquare.html?w2xPath=/ui/pp/index_pp.xml&menuCd=index3" target="_blank" rel="noopener" style="color:#b45309;font-weight:700">홈택스 → 상담·제보 → 기준시가 조회</a>에서 확인하세요.
+      ℹ️ 검색한 지번과 정확히 같은 기준시가 자료가 없어 <b>같은 본번의 건물</b>을 보여드렸습니다. 건물명을 확인하세요.
+      정확한 값은 <a href="https://www.hometax.go.kr/websquare/websquare.html?w2xPath=/ui/pp/index_pp.xml&menuCd=index3" target="_blank" rel="noopener" style="color:#b45309;font-weight:700">홈택스 기준시가 조회</a>에서도 확인할 수 있어요.
     </div>` : '';
   // 개별주택가격 (단독·다가구, 전국 조회일 때만)
   const indvdBar = (data.indvd_price != null) ? `
@@ -1707,7 +1765,10 @@ function renderResult(geo, data) {
 
   // ── 오피스텔 섹션 ──
   if (hasGJ) {
-    if (hasGD) html += `<div class="section-title"><span class="badge badge-오피스텔">오피스텔</span> 기준시가</div>`;
+    const gjHasStore = data.gigjungsi_items.some(r => r.kind === '상가');
+    const gjHasOffi  = data.gigjungsi_items.some(r => r.kind !== '상가');
+    const gjLabel = gjHasStore && gjHasOffi ? '오피스텔·상가' : gjHasStore ? '상가' : '오피스텔';
+    if (hasGD || gjHasStore) html += `<div class="section-title"><span class="badge badge-오피스텔">${gjLabel}</span> 기준시가</div>`;
 
     html += `
     <div class="analysis-bar">
@@ -1718,7 +1779,12 @@ function renderResult(geo, data) {
       <span class="hint">각 호실에 상대방 낙찰가를 입력하면 기준시가·허그한도 대비 분석을 제공합니다 · 허그한도 금액 클릭 시 수익률 분석에 자동 반영</span>
     </div>
     <div id="gj_summary" class="summary-panel"></div>
-    <div class="result-count">${data.gigjungsi_count}건</div>
+    <div class="result-count" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>${data.gigjungsi_count.toLocaleString('ko-KR')}건${data.gj_source === 'nts' ? ` · ${GS_GIJUN_DATE} 기준 · 출처: 국세청` : ''}${gjHasStore ? ' · 상가는 허그 보증 대상이 아님' : ''}</span>
+      ${data.gigjungsi_count > 30 ? `<input id="gj_filter" type="text" placeholder="층·호 검색 (예: 1203호)" oninput="filterGJRows(this.value)"
+        style="padding:5px 10px;border:1.5px solid #d0d7e4;border-radius:6px;font-size:12px;font-family:inherit;width:200px">
+        <span id="gj_filter_cnt" style="font-size:12px;color:#888"></span>` : ''}
+    </div>
     <div class="table-wrap">
     <table id="gj_table">
       <thead><tr>
@@ -1743,9 +1809,10 @@ function renderResult(geo, data) {
       <tbody>`;
 
     data.gigjungsi_items.forEach((r, i) => {
-      const hug = Math.round(r.total_price * 1.26);
+      const isStore = r.kind === '상가';
+      const hug = isStore ? 0 : Math.round(r.total_price * 1.26);
       html += `<tr id="gjr_${i}">
-        <td>${r.bldg_name||'-'}</td>
+        <td>${r.bldg_name||'-'}${isStore ? ' <span class="badge badge-기타" style="font-size:10px;padding:1px 6px">상가</span>' : ''}${r.dong_nm && !/단일/.test(r.dong_nm) ? ` <small style="color:#888">${r.dong_nm}</small>` : ''}</td>
         <td>${r.floor_no||'-'}층</td>
         <td>${r.ho_no||'-'}</td>
         <td class="num">${r.excl_area}</td>
@@ -1753,7 +1820,9 @@ function renderResult(geo, data) {
         <td class="num">${Number(r.bldg_area).toFixed(3)}</td>
         <td class="price">${Number(r.price).toLocaleString('ko-KR')}</td>
         <td class="price">${Number(r.total_price).toLocaleString('ko-KR')}원</td>
-        <td class="hug-col" title="클릭하면 수익률 분석에 자동 반영" onclick="sendHugToCalc('gj',${i})">${Number(hug).toLocaleString('ko-KR')}원</td>
+        ${isStore
+          ? `<td class="num" style="color:#aaa">-</td>`
+          : `<td class="hug-col" title="클릭하면 수익률 분석에 자동 반영" onclick="sendHugToCalc('gj',${i})">${Number(hug).toLocaleString('ko-KR')}원</td>`}
         <td class="bid-input-cell" id="bid_td_${i}">
           <input class="bid-input" type="number" placeholder="금액 입력"
             oninput="calcBid(${i}, this.value)"
@@ -1846,6 +1915,28 @@ function renderResult(geo, data) {
   document.getElementById('result_area').innerHTML = html;
 }
 
+// ── 오피스텔·상가 층·호 검색 ─────────────────────────────────
+function filterGJRows(q) {
+  const words = String(q || '').trim().split(/\s+/).filter(Boolean);
+  let shown = 0;
+  gItems.forEach((r, i) => {
+    const tr = document.getElementById('gjr_' + i);
+    if (!tr) return;
+    const ho = String(r.ho_no || '').replace(/호$/, ''), fl = String(r.floor_no || '');
+    const ok = !words.length || words.every(raw => {
+      if (/층$/.test(raw)) return fl === raw.replace(/층$/, '');
+      const w = raw.replace(/호$/, '');
+      if (!w) return true;
+      if (/^[0-9A-Za-z-]+$/.test(w)) return ho === w || ho.endsWith('-' + w);
+      return String(r.bldg_name || '').includes(w) || String(r.dong_nm || '').includes(w) || (w === '상가' && r.kind === '상가');
+    });
+    tr.style.display = ok ? '' : 'none';
+    if (ok) shown++;
+  });
+  const cnt = document.getElementById('gj_filter_cnt');
+  if (cnt) cnt.textContent = words.length ? `${shown.toLocaleString('ko-KR')}건 표시` : '';
+}
+
 // ── 공동주택 동·호 검색 (세대가 많은 대단지용) ─────────────────
 function filterGDRows(q) {
   const words = String(q || '').trim().split(/\s+/).filter(Boolean);
@@ -1873,7 +1964,7 @@ function sendHugToCalc(type, i) {
   let addrText, hugVal;
   if (type === 'gj') {
     const r = gItems[i];
-    if (!r) return;
+    if (!r || r.kind === '상가') return;
     hugVal = Math.round(r.total_price * 1.26);
     addrText = `${r.bldg_name || ''} ${r.ho_no ? r.ho_no + '호' : ''}`.trim();
   } else if (type === 'indvd') {
