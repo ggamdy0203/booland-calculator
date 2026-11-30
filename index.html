@@ -1348,13 +1348,13 @@
 </style>
 <div id="gongsigaEmbed">
   <header>
-    <h1>부산 부동산 가격 조회</h1>
-    <p>2026년 기준 · 오피스텔 기준시가 / 공동주택 공시가격 · 허그한도 금액을 클릭하면 수익률 분석에 자동 반영됩니다</p>
+    <h1>전국 부동산 가격 조회</h1>
+    <p>공동주택 공시가격 · 개별주택가격 · 개별공시지가(전국) / 오피스텔 기준시가(부산) · 허그한도 금액을 클릭하면 수익률 분석에 자동 반영됩니다</p>
   </header>
   <div class="search-wrap">
     <div class="search-box" style="position:relative">
       <input id="addr_input" type="text"
-        placeholder="건물명 또는 주소 입력 (예: 루미랑스, 온천동 1410-5)"
+        placeholder="건물명 또는 주소 입력 (예: 루미랑스, 잠실 리센츠, 둔산동 1509)"
         onkeydown="if(event.key==='Enter') doSearch()"
         autocomplete="off" />
       <button id="search_btn" onclick="doSearch()">조회</button>
@@ -1370,6 +1370,7 @@ const KAKAO_KEY = '665c3a3b10292afb05411a6cd25599da';
 let gItems = [];   // 현재 조회된 기준시가 목록
 let gGDItems = []; // 공동주택 목록
 let gGeo = null;   // 현재 조회된 건물 주소 정보
+let _lastData = null; // 마지막 조회 결과 (개별주택가격 허그한도 연동용)
 
 // ── 카카오 API ────────────────────────────────────────────────
 const KAKAO_HDR = { Authorization: `KakaoAK ${KAKAO_KEY}` };
@@ -1393,19 +1394,177 @@ async function kakaoAddress(addr) {
     bdong_cd: a.b_code,
     bun: parseInt(a.main_address_no) || 0,
     ji:  parseInt(a.sub_address_no)  || 0,
+    mtn: doc.address?.mountain_yn === 'Y',
     address_name: doc.address_name,
+  };
+}
+
+// ── 전국 조회 (vworld 국가공간정보 API, JSONP) ─────────────────────
+//  · 공동주택 공시가격(아파트·연립·다세대) : getApartHousingPriceAttr
+//  · 개별주택가격(단독·다가구)            : getIndvdHousingPriceAttr
+//  · 개별공시지가                         : getIndvdLandPriceAttr
+//  vworld는 CORS를 막지만 JSONP(callback)는 허용하므로 브라우저에서 직접 호출 가능
+const GS_VWORLD_DEFAULT_KEY = '68E62C9C-9CDD-3A7A-AC25-4574AA4AA17F';
+const GS_VWORLD_DOMAIN = 'https://ggamdy0203.github.io';
+const GS_BUSAN_SIDO = '26';     // 법정동코드 앞 2자리 26 = 부산
+const GS_MAX_PAGES  = 40;       // 1페이지 1,000세대 → 최대 4만 세대까지
+
+function _gsVworldKey() {
+  try { return localStorage.getItem('vworldApiKey') || GS_VWORLD_DEFAULT_KEY; }
+  catch (_) { return GS_VWORLD_DEFAULT_KEY; }
+}
+
+function _gsJsonp(url, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const cb = '_gsvw_' + Date.now() + Math.random().toString(36).slice(2, 8);
+    const script = document.createElement('script');
+    const timer = setTimeout(() => { cleanup(); reject(new Error('vworld 응답 시간 초과')); }, timeoutMs);
+    function cleanup() { clearTimeout(timer); try { delete window[cb]; } catch (_) { window[cb] = undefined; } script.remove(); }
+    window[cb] = data => { cleanup(); resolve(data); };
+    script.onerror = () => { cleanup(); reject(new Error('vworld 연결 실패')); };
+    script.src = url + '&callback=' + cb;
+    document.head.appendChild(script);
+  });
+}
+
+async function _gsVworld(endpoint, pnu, year, rows, page) {
+  const url = `https://api.vworld.kr/ned/data/${endpoint}?pnu=${pnu}&stdrYear=${year}` +
+    `&format=json&numOfRows=${rows}&pageNo=${page}` +
+    `&key=${_gsVworldKey()}&domain=${encodeURIComponent(GS_VWORLD_DOMAIN)}`;
+  const d = await _gsJsonp(url);
+  if (d?.error) throw new Error(`vworld 오류(${d.error.code || ''}) ${d.error.text || ''}`.trim());
+  const body = Object.values(d || {})[0] || {};          // apartHousingPrices / indvdLandPrices ...
+  let list = body.field || [];
+  if (!Array.isArray(list)) list = [list];
+  return { list, total: parseInt(body.totalCount) || list.length };
+}
+
+function _gsPnu(geo) {
+  return String(geo.bdong_cd) + (geo.mtn ? '2' : '1') +
+    String(geo.bun || 0).padStart(4, '0') + String(geo.ji || 0).padStart(4, '0');
+}
+
+// 올해 데이터가 아직 없으면 작년, 재작년 순으로 조회
+async function _gsLatest(fn) {
+  const y = new Date().getFullYear();
+  for (const yr of [y, y - 1, y - 2]) {
+    const r = await fn(yr);
+    if (r) return { year: yr, ...r };
+  }
+  return null;
+}
+
+async function _gsApartItems(pnu) {
+  return _gsLatest(async yr => {
+    const first = await _gsVworld('getApartHousingPriceAttr', pnu, yr, 1000, 1);
+    if (!first.list.length) return null;
+    let all = first.list;
+    const pages = Math.min(Math.ceil(first.total / 1000), GS_MAX_PAGES);
+    if (pages > 1) {
+      const rest = await Promise.all(
+        Array.from({ length: pages - 1 }, (_, k) => _gsVworld('getApartHousingPriceAttr', pnu, yr, 1000, k + 2))
+      );
+      rest.forEach(r => { all = all.concat(r.list); });
+    }
+    const num = v => { const n = parseInt(String(v || '').replace(/[^0-9]/g, '')); return isNaN(n) ? 0 : n; };
+    // vworld가 같은 세대를 중복으로 돌려주는 경우가 있어서 단지·동·호 기준으로 하나만 남김 (최신 갱신본 우선)
+    const uniq = new Map();
+    for (const it of all) {
+      const k = `${it.aphusCode}|${it.dongNm}|${it.hoNm}`;
+      const prev = uniq.get(k);
+      if (!prev || String(it.lastUpdtDt || '') > String(prev.lastUpdtDt || '')) uniq.set(k, it);
+    }
+    all = [...uniq.values()];
+    const items = all.map(it => ({
+      danji_nm:  it.aphusNm || '',
+      kind:      it.aphusSeCodeNm || '',
+      dong:      it.dongNm || '',
+      floor:     it.floorNm || '',
+      ho_nm:     it.hoNm || '',
+      excl_area: parseFloat(it.prvuseAr) || 0,
+      price:     num(it.pblntfPc),
+    })).filter(it => it.price > 0);
+    items.sort((a, b) =>
+      a.dong.localeCompare(b.dong, 'ko', { numeric: true }) ||
+      (num(a.floor) - num(b.floor)) ||
+      a.ho_nm.localeCompare(b.ho_nm, 'ko', { numeric: true }));
+    return items.length ? { items, total: first.total } : null;
+  });
+}
+
+async function _gsLandPrice(pnu) {
+  return _gsLatest(async yr => {
+    const { list } = await _gsVworld('getIndvdLandPriceAttr', pnu, yr, 10, 1);
+    if (!list.length) return null;
+    const latest = [...list].sort((a, b) => String(b.lastUpdtDt || '').localeCompare(String(a.lastUpdtDt || '')))[0];
+    const v = parseInt(latest.pblntfPclnd);
+    return v > 0 ? { price: v } : null;
+  });
+}
+
+async function _gsIndvdHouse(pnu) {
+  return _gsLatest(async yr => {
+    const { list } = await _gsVworld('getIndvdHousingPriceAttr', pnu, yr, 10, 1);
+    if (!list.length) return null;
+    const latest = [...list].sort((a, b) => String(b.lastUpdtDt || '').localeCompare(String(a.lastUpdtDt || '')))[0];
+    const v = parseInt(String(latest.housePc || latest.pblntfPc || '').replace(/[^0-9]/g, ''));
+    return v > 0 ? { price: v } : null;
+  });
+}
+
+// 부산 서버와 같은 모양의 결과 객체를 만들어서 renderResult를 그대로 재사용
+async function fetchNationwide(geo) {
+  const pnu = _gsPnu(geo);
+  const [apt, land, house] = await Promise.allSettled([
+    _gsApartItems(pnu), _gsLandPrice(pnu), _gsIndvdHouse(pnu)
+  ]);
+  const ok = r => (r.status === 'fulfilled' ? r.value : null);
+  const a = ok(apt), l = ok(land), h = ok(house);
+  if (!a && !l && !h && [apt, land, house].every(r => r.status === 'rejected')) {
+    throw new Error(apt.reason?.message || 'vworld 조회 실패');
+  }
+  return {
+    source:          'vworld',
+    bldg_type:       a ? '공동주택' : '기타',
+    bldg_info:       null,
+    gongsi_price:    l ? l.price : null,
+    gongsi_year:     l ? l.year : null,
+    indvd_price:     h ? h.price : null,
+    indvd_year:      h ? h.year : null,
+    gongdong_year:   a ? a.year : null,
+    gigjungsi_count: 0,
+    gigjungsi_items: [],
+    gongdong_count:  a ? a.items.length : 0,
+    gongdong_items:  a ? a.items : [],
   };
 }
 
 // ── 공통: bdong_cd+bun+ji로 조회 후 렌더 ─────────────────────
 async function fetchAndRender(geo) {
-  setLoading('건물 정보를 조회하는 중입니다...');
-  const r = await fetch(`https://busan-bid-tool.onrender.com/api/lookup?bdong_cd=${geo.bdong_cd}&bun=${geo.bun}&ji=${geo.ji}`);
-  if (!r.ok) throw new Error(`서버 오류 (HTTP ${r.status})`);
-  const data = await r.json();
+  const isBusan = String(geo.bdong_cd || '').startsWith(GS_BUSAN_SIDO);
+  let data = null;
+  if (isBusan) {
+    // 부산: 오피스텔 기준시가까지 있는 자체 서버 우선, 실패하면 전국 조회로 대체
+    setLoading('건물 정보를 조회하는 중입니다... (서버가 잠들어 있으면 최대 1분 걸릴 수 있어요)');
+    try {
+      const r = await fetch(`https://busan-bid-tool.onrender.com/api/lookup?bdong_cd=${geo.bdong_cd}&bun=${geo.bun}&ji=${geo.ji}`);
+      if (!r.ok) throw new Error(`서버 오류 (HTTP ${r.status})`);
+      data = await r.json();
+      data.source = 'busan';
+    } catch (e) {
+      console.warn('[공시가] 부산 서버 실패 → 전국 조회로 대체', e);
+      data = null;
+    }
+  }
+  if (!data) {
+    setLoading('전국 공시가격을 조회하는 중입니다...');
+    data = await fetchNationwide(geo);
+    data.is_busan = isBusan;
+  }
   gItems   = data.gigjungsi_items || [];
   gGDItems = data.gongdong_items  || [];
   gGeo     = geo;
+  _lastData = data;
   renderResult(geo, data);
 }
 
@@ -1417,7 +1576,7 @@ function showKakaoList(docs) {
       <div style="font-size:15px;font-weight:700;color:#1a2a4a;margin-bottom:4px">
         검색 결과 ${docs.length}건 — 선택하세요
       </div>
-      <div style="font-size:12px;color:#aaa;margin-bottom:12px">부산 외 지역은 데이터가 없을 수 있습니다</div>
+      <div style="font-size:12px;color:#aaa;margin-bottom:12px">공동주택 공시가격은 전국 조회 · 오피스텔 기준시가는 부산만 제공됩니다</div>
       <div style="display:flex;flex-direction:column">
         ${docs.map((doc, i) => {
           const road = doc.road_address_name ? `<div style="font-size:13px;color:#3a7bd5;margin-top:2px">[도로명] ${doc.road_address_name}</div>` : '';
@@ -1487,6 +1646,37 @@ async function doSearch() {
 function renderResult(geo, data) {
   const hasGJ = data.gigjungsi_count > 0;
   const hasGD = data.gongdong_count  > 0;
+  const isNation = data.source === 'vworld';
+  const won = v => Number(v).toLocaleString('ko-KR') + '원';
+  // 부산 외 지역 안내 (오피스텔 기준시가는 홈택스에서만 확인 가능)
+  const offiNote = (isNation && !data.is_busan) ? `
+    <div style="margin-top:12px;padding:10px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12px;color:#92400e;line-height:1.6">
+      ℹ️ 부산 외 지역은 <b>오피스텔 기준시가</b>를 자동 조회할 수 없습니다.
+      오피스텔이라면 <a href="https://www.hometax.go.kr/websquare/websquare.html?w2xPath=/ui/pp/index_pp.xml&menuCd=index3" target="_blank" rel="noopener" style="color:#b45309;font-weight:700">홈택스 → 상담·제보 → 기준시가 조회</a>에서 확인하세요.
+    </div>` : '';
+  // 개별주택가격 (단독·다가구, 전국 조회일 때만)
+  const indvdBar = (data.indvd_price != null) ? `
+    <div class="gongsi-bar" style="background:#eff6ff;border-color:#93c5fd;margin-left:8px">
+      <span class="gongsi-label" style="color:#1e40af">개별주택가격 (${data.indvd_year})</span>
+      <span class="gongsi-price" style="color:#1d4ed8">${won(data.indvd_price)}</span>
+      <span class="hug-col" title="클릭하면 수익률 분석에 자동 반영" onclick="sendHugToCalc('indvd',0)" style="font-size:13px">허그한도 ${won(Math.round(data.indvd_price * 1.26))}</span>
+    </div>` : '';
+  const landBar = (data.gongsi_price != null) ? `
+    <div class="gongsi-bar">
+      <span class="gongsi-label">개별공시지가 (${data.gongsi_year || new Date().getFullYear()})</span>
+      <span class="gongsi-price">${Number(data.gongsi_price).toLocaleString('ko-KR')}원/㎡</span>
+    </div>` : '';
+  if (!hasGJ && !hasGD && data.indvd_price != null) {
+    document.getElementById('result_area').innerHTML = `
+      <div class="card">
+        <div class="bldg-header">
+          <span class="addr">${geo.address_name}</span>
+          <span class="badge badge-기타">단독·다가구</span>
+        </div>
+        ${landBar}${indvdBar}${offiNote}
+      </div>`;
+    return;
+  }
   if (!hasGJ && !hasGD) {
     document.getElementById('result_area').innerHTML = `
       <div class="card">
@@ -1494,8 +1684,10 @@ function renderResult(geo, data) {
           <span class="addr">${geo.address_name}</span>
           <span class="badge badge-${data.bldg_type}">${data.bldg_type}</span>
         </div>
-        <div class="msg-empty">조회된 가격 정보가 없습니다.<br>
-          <small>DB에 해당 주소의 데이터가 없거나 주소가 정확하지 않을 수 있습니다.</small></div>
+        ${landBar}
+        <div class="msg-empty">조회된 주택 가격 정보가 없습니다.<br>
+          <small>공시 대상이 아닌 건물(상가·오피스텔 등)이거나 주소가 정확하지 않을 수 있습니다.</small></div>
+        ${offiNote}
       </div>`;
     return;
   }
@@ -1511,12 +1703,7 @@ function renderResult(geo, data) {
   }
   html += `</div>`;
 
-  if (data.gongsi_price != null) {
-    html += `<div class="gongsi-bar">
-      <span class="gongsi-label">개별공시지가 (2026)</span>
-      <span class="gongsi-price">${Number(data.gongsi_price).toLocaleString('ko-KR')}원/㎡</span>
-    </div>`;
-  }
+  html += landBar + indvdBar;
 
   // ── 오피스텔 섹션 ──
   if (hasGJ) {
@@ -1602,7 +1789,12 @@ function renderResult(geo, data) {
       <span class="hint">각 호실에 상대방 낙찰가를 입력하면 공시가격·허그한도 대비 분석을 제공합니다 · 허그한도 금액 클릭 시 수익률 분석에 자동 반영</span>
     </div>
     <div id="gd_summary" class="summary-panel"></div>
-    <div class="result-count">${data.gongdong_count}건</div>
+    <div class="result-count" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>${data.gongdong_count.toLocaleString('ko-KR')}건${data.gongdong_year ? ` · ${data.gongdong_year}년 공시` : ''}${isNation ? ' · 출처: 국가공간정보(vworld)' : ''}</span>
+      ${data.gongdong_count > 30 ? `<input id="gd_filter" type="text" placeholder="동·호 검색 (예: 101 1203)" oninput="filterGDRows(this.value)"
+        style="padding:5px 10px;border:1.5px solid #d0d7e4;border-radius:6px;font-size:12px;font-family:inherit;width:200px">
+        <span id="gd_filter_cnt" style="font-size:12px;color:#888"></span>` : ''}
+    </div>
     <div class="table-wrap">
     <table id="gd_table">
       <thead><tr>
@@ -1650,8 +1842,30 @@ function renderResult(geo, data) {
     html += `</tbody></table></div>`;
   }
 
-  html += `</div>`;
+  html += offiNote + `</div>`;
   document.getElementById('result_area').innerHTML = html;
+}
+
+// ── 공동주택 동·호 검색 (세대가 많은 대단지용) ─────────────────
+function filterGDRows(q) {
+  const words = String(q || '').trim().split(/\s+/).filter(Boolean);
+  let shown = 0;
+  gGDItems.forEach((r, i) => {
+    const tr = document.getElementById('gdr_' + i);
+    if (!tr) return;
+    const dong = String(r.dong || ''), ho = String(r.ho_nm || '');
+    // 숫자는 동·호와 정확히 일치해야 함 (예: 501 → 1501호는 제외), 글자는 단지명에 포함되면 통과
+    const ok = !words.length || words.every(raw => {
+      const w = raw.replace(/[동호]$/, '');
+      if (!w) return true;
+      if (/^[0-9A-Za-z-]+$/.test(w)) return dong === w || ho === w;
+      return String(r.danji_nm || '').includes(w) || dong.includes(w) || ho.includes(w);
+    });
+    tr.style.display = ok ? '' : 'none';
+    if (ok) shown++;
+  });
+  const cnt = document.getElementById('gd_filter_cnt');
+  if (cnt) cnt.textContent = words.length ? `${shown.toLocaleString('ko-KR')}건 표시` : '';
 }
 
 // ── 허그한도 클릭 → 수익률 분석 탭에 자동 반영 ──────────────────
@@ -1662,6 +1876,10 @@ function sendHugToCalc(type, i) {
     if (!r) return;
     hugVal = Math.round(r.total_price * 1.26);
     addrText = `${r.bldg_name || ''} ${r.ho_no ? r.ho_no + '호' : ''}`.trim();
+  } else if (type === 'indvd') {
+    if (!_lastData || _lastData.indvd_price == null) return;
+    hugVal = Math.round(_lastData.indvd_price * 1.26);
+    addrText = gGeo?.address_name || '';
   } else {
     const r = gGDItems[i];
     if (!r) return;
